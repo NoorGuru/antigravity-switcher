@@ -12,12 +12,22 @@ _agy_is_macos() {
   [[ "$OSTYPE" == "darwin"* ]]
 }
 
+_agy_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout &>/dev/null; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
 _agy_keyring_get() {
   local service="$1"
   if _agy_is_macos; then
-    security find-generic-password -s "$service" -a antigravity -w 2>/dev/null
+    _agy_timeout 5 security find-generic-password -s "$service" -a antigravity -w 2>/dev/null
   else
-    secret-tool lookup service "$service" username antigravity 2>/dev/null
+    _agy_timeout 5 secret-tool lookup service "$service" username antigravity 2>/dev/null
   fi
 }
 
@@ -25,18 +35,18 @@ _agy_keyring_set() {
   local service="$1"
   local token="$2"
   if _agy_is_macos; then
-    security add-generic-password -U -s "$service" -a antigravity -w "$token" 2>/dev/null
+    _agy_timeout 8 security add-generic-password -U -s "$service" -a antigravity -w "$token" 2>/dev/null
   else
-    printf "%s" "$token" | secret-tool store --label="$service" service "$service" username antigravity 2>/dev/null
+    printf "%s" "$token" | _agy_timeout 8 secret-tool store --label="$service" service "$service" username antigravity 2>/dev/null
   fi
 }
 
 _agy_keyring_del() {
   local service="$1"
   if _agy_is_macos; then
-    security delete-generic-password -s "$service" -a antigravity 2>/dev/null
+    _agy_timeout 5 security delete-generic-password -s "$service" -a antigravity 2>/dev/null
   else
-    secret-tool clear service "$service" username antigravity 2>/dev/null
+    _agy_timeout 5 secret-tool clear service "$service" username antigravity 2>/dev/null
   fi
 }
 
@@ -48,16 +58,27 @@ _agy_get_email() {
   [[ -z "$token" ]] && return
   python3 -c "
 import sys, json, base64
-raw = sys.argv[1]
-if raw.startswith('go-keyring-base64:'):
-  raw = raw.split(':', 1)[1]
+raw = sys.argv[1].strip()
 try:
-  data = json.loads(base64.b64decode(raw).decode())
+  if raw.startswith('{'):
+    data = json.loads(raw)
+  else:
+    if raw.startswith('go-keyring-base64:'):
+      raw = raw.split(':', 1)[1]
+    data = json.loads(base64.b64decode(raw).decode())
+  email = ''
   id_tok = data.get('id_token', '')
-  if '.' in id_tok:
-    p = id_tok.split('.')[1]
-    p += '=' * ((4 - len(p) % 4) % 4)
-    print(json.loads(base64.urlsafe_b64decode(p).decode()).get('email', ''))
+  if isinstance(id_tok, str) and '.' in id_tok:
+    try:
+      p = id_tok.split('.')[1]
+      p += '=' * ((4 - len(p) % 4) % 4)
+      email = json.loads(base64.urlsafe_b64decode(p).decode()).get('email', '')
+    except Exception:
+      pass
+  if not email:
+    email = data.get('id_token_email') or ''
+  if email:
+    print(email)
 except Exception:
   pass
 " "$token" 2>/dev/null
@@ -360,7 +381,7 @@ for i in range(1, 6):
     else:
         cmd = ['secret-tool', 'lookup', 'service', f'agy-slot-{i}', 'username', 'antigravity']
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
         tok = res.stdout.strip()
         if tok and not tok.startswith('security:'):
             data['slots'][str(i)] = tok
@@ -432,7 +453,10 @@ for slot_str, token in sorted(slots.items(), key=lambda x: int(x[0]) if x[0].isd
         if is_mac:
             subprocess.run(['security', 'add-generic-password', '-U', '-s', service, '-a', 'antigravity', '-w', token], check=True, stdout=subprocess.DEVNULL)
         else:
-            subprocess.run(['secret-tool', 'store', f'--label={service}', 'service', service, 'username', 'antigravity'], input=token.encode(), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            subprocess.run(['secret-tool', 'store', f'--label={service}', 'service', service, 'username', 'antigravity'], input=token.encode(), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=8)
+    except subprocess.TimeoutExpired:
+        print(f'❌ Keyring is unresponsive (timed out storing Slot {slot}).')
+        sys.exit(1)
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode() if e.stderr else str(e)
         print(f'❌ Failed to store Slot {slot} in keyring: {err}')
@@ -452,10 +476,14 @@ for slot_str, token in sorted(slots.items(), key=lambda x: int(x[0]) if x[0].isd
 # Set first slot as active default
 if first_slot:
     f_slot, f_token, f_email = first_slot
-    if is_mac:
-        subprocess.run(['security', 'add-generic-password', '-U', '-s', 'gemini', '-a', 'antigravity', '-w', f_token], check=True, stdout=subprocess.DEVNULL)
-    else:
-        subprocess.run(['secret-tool', 'store', '--label=gemini', 'service', 'gemini', 'username', 'antigravity'], input=f_token.encode(), check=True, stdout=subprocess.DEVNULL)
+    try:
+        if is_mac:
+            subprocess.run(['security', 'add-generic-password', '-U', '-s', 'gemini', '-a', 'antigravity', '-w', f_token], check=True, stdout=subprocess.DEVNULL)
+        else:
+            subprocess.run(['secret-tool', 'store', '--label=gemini', 'service', 'gemini', 'username', 'antigravity'], input=f_token.encode(), check=True, stdout=subprocess.DEVNULL, timeout=8)
+    except subprocess.TimeoutExpired:
+        print('❌ Keyring is unresponsive (timed out activating default session).')
+        sys.exit(1)
 
     cache_path = os.path.expanduser('~/.config/antigravity/current_account.json')
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
